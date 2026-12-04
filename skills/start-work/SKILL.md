@@ -1,6 +1,6 @@
 ---
 name: start-work
-description: Begin work on a GitHub issue in an isolated git worktree, never in the repo root. Use this skill whenever the user wants to start, pick up, or begin working on an issue — triggers on phrases like "start work on #123", "let's work on issue 123", "pick up #123", "begin the fix for that issue", or when handed off from create-issue after filing a new issue. Resolves the issue, derives a branch name, and checks the work out into a worktree under .claude/worktrees/, then builds a shared understanding of the problem and settles an approach (via grill-me) before implementing.
+description: Begin work on a GitHub issue in an isolated git worktree, never in the repo root. Use this skill whenever the user wants to start, pick up, or begin working on an issue — triggers on phrases like "start work on #123", "let's work on issue 123", "pick up #123", "begin the fix for that issue", or when handed off from create-issue after filing a new issue. Resolves the issue, derives a branch name, and checks the work out into a worktree under .claude/worktrees/, then has an Opus planner verify the issue's premises and goals and produce a plan, and hands the validated plan to a Sonnet implementer.
 user-invocable: true
 argument-hint: "[issue-number | owner/repo#number | url]"
 ---
@@ -9,13 +9,13 @@ argument-hint: "[issue-number | owner/repo#number | url]"
 
 Begin work on a GitHub issue by checking it out into an isolated git **worktree** — never editing in the repo root. The worktree lives at `<repo-root>/.claude/worktrees/<branch>` and its branch is named for the issue, so the work is isolated from the main checkout and from other in-flight jobs.
 
-**Perform ALL steps inline in the current agent. Do NOT spawn subagents.** The steps are sequential and each depends on the previous one's result.
+**Steps 1-6 (issue resolution and worktree setup) run inline in the current agent; do not spawn subagents for them.** They are sequential and each depends on the previous one's result. Steps 7 and 8 deliberately delegate: planning to an Opus 5.5 agent, implementation to a Sonnet 5.5 agent. The main session only orchestrates and can stay on any model.
 
 ## Why this exists
 
 Starting issue work directly in the repo root mixes it with the working copy, risks clobbering other parallel work, and leaves no clean branch boundary. This skill makes "start work" mean "enter a worktree": one issue → one branch → one worktree directory. It is the entry point both for picking up an already-filed issue and for the handoff from `create-issue` after a new issue is filed.
 
-"Start work" also does **not** mean "start coding immediately." Once the worktree is ready, understand the problem and agree on an approach *before* implementing (the planning phase in Step 7) — a jump straight to a solution is the thing this skill is meant to prevent, not just an unisolated edit.
+"Start work" also does **not** mean "start coding immediately." Once the worktree is ready, validate the issue and agree on a plan *before* implementing (the planning phase in Step 7), then hand the validated plan to an implementer (Step 8). A jump straight to a solution is the thing this skill is meant to prevent, not just an unisolated edit.
 
 ## Process
 
@@ -81,27 +81,47 @@ Activate the project's conda env as usual (from the project `CLAUDE.md`, or the 
 
 Report: the issue (number + URL), the branch name, and the worktree path now in effect. Confirm the session is working inside the worktree (`pwd` under `.claude/worktrees/`). **Stop here — do not start editing yet.** Move to the planning phase.
 
-### Step 7 — Understand the problem and plan before implementing
+### Step 7: Validate the issue and plan (Opus 5.5)
 
-Do not jump straight into a solution. First build a shared understanding of the problem and the candidate approaches, *then* implement.
+Do not jump straight into a solution. First have an Opus agent check that the issue is worth doing as written, then produce a plan.
 
-1. **Research (read-only).** Read the issue body and the relevant code/config so you can discuss the problem concretely. No edits in this step.
-2. **Invoke `/grill-me`.** Hand it the issue and what the research surfaced, and let it interview the user about the problem and candidate solutions, resolving each decision branch until the design is settled. The deliverable of this phase is an agreed approach, not code.
+**1. Spawn the planner.** Use the Agent tool with `subagent_type: "deep-reasoner"` (pinned to Opus, read-only, never edits). Brief it with: the issue number, URL, body and comments; the worktree absolute path; and the instruction to work read-only against the code. Ask it to return, in this order:
 
-**This phase is default-on but skippable.** Go straight to Step 8 when:
+- **Premise check.** For each claim in the issue (the bug exists, the cause is what the issue says, the feature is not already covered, the proposed fix addresses the stated goal), a verdict of `holds`, `does not hold`, or `unverified`, with evidence (file:line, repro, or command output). Per `rules/claims-vs-hypotheses.md`, a premise without evidence is `unverified`, not `holds`.
+- **Goal check.** Whether the stated goal is the real goal, and whether the issue's proposed approach actually achieves it.
+- **Plan.** Only if the premises hold: files to change, the approach, tests to add, and what is explicitly out of scope.
+- **Open decisions.** Genuine forks that need a human call, each with a recommendation.
+
+**2. Gate on the verdict (main session).**
+
+- **A premise does not hold, or the goal is wrong** → stop. Report the evidence and ask the user whether to revise or close the issue. Do not implement.
+- **Open decisions remain** → run `/grill-me` with the planner's open decisions only, until each is settled.
+- **All premises hold and no open decisions** → the plan is validated; continue to Step 8.
+
+Show the user the validated plan in a few lines before handing off.
+
+**This phase is default-on but skippable.** Go straight to Step 8 (implementing inline, without a plan) when:
 - the user opts out (e.g. "just do it", "skip planning", "no need to plan"), or
-- the task is obviously trivial or mechanical (a typo, a one-line change, a rote/boilerplate edit) where there is nothing to grill.
+- the task is obviously trivial or mechanical (a typo, a one-line change, a rote/boilerplate edit) where there is nothing to validate.
 
-When you skip, say so in one line (e.g. "Trivial change — skipping the planning phase") so the user can redirect if they disagree.
+When you skip, say so in one line (e.g. "Trivial change, skipping the planning phase") so the user can redirect if they disagree.
 
-### Step 8 — Implement
+### Step 8: Implement (Sonnet 5.5)
 
-With the approach agreed (or the planning phase deliberately skipped), implement the change in the worktree.
+Hand the validated plan to an implementer. Use the Agent tool with `subagent_type: "code-craftsman"` (pinned to Sonnet). Its brief must be self-contained, since it sees none of this conversation:
+
+- the issue number and URL, and the validated plan verbatim (including out-of-scope items and any decisions settled in `/grill-me`)
+- the worktree absolute path, with the instruction to work only there, never the repo root
+- `PYTHONPATH="$PWD/src"` and the conda env from Step 5, if applicable
+- the instruction to write tests for new behavior, commit them separately from the implementation, and report what it ran
+
+If the planner or the implementer finds the plan wrong mid-flight, it should stop and report rather than improvise. When it returns, the main session checks the diff against the plan and the reported test results before telling the user the work is done. If the planning phase was skipped, implement inline in the main session instead of spawning an agent.
 
 ## Guardrails
 
 - **Never start issue work in the repo root.** The whole point is isolation; if `EnterWorktree` is unavailable, say so explicitly rather than silently editing in place.
-- **Plan before you implement.** Once the worktree is ready, understand the problem and settle the approach via `/grill-me` (Step 7) before editing. Skip only for an explicit user opt-out or an obviously trivial change — never silently jump to a solution.
+- **Validate, then plan, then implement.** Once the worktree is ready, an Opus planner verifies the issue's premises and goals and writes the plan (Step 7); only a validated plan goes to the Sonnet implementer (Step 8). Skip only for an explicit user opt-out or an obviously trivial change; never silently jump to a solution.
+- **A failed premise stops the work.** If the planner finds the issue's premise does not hold, report it to the user instead of implementing anyway.
 - **Reuse, don't duplicate.** An existing branch/worktree/PR for the issue is the home — enter it rather than forking a parallel branch.
 - **Don't `pip install -e .` in the worktree** for `src/`-layout repos; use `PYTHONPATH` (Step 5).
 - **Confirm before starting on a closed issue** or on an existing PR's branch.

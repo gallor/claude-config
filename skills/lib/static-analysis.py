@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Run deterministic static analysis tools on changed Python and Rust files.
 
-Usage: static-analysis.py <base_ref> [repo_root] [output_dir]
+Usage: static-analysis.py <base_ref> [repo_root] [output_dir] [--worktree]
 
   base_ref    Git ref to diff against (e.g. origin/main, HEAD~1, abc123)
   repo_root   Repository root directory. Default: cwd.
   output_dir  Where to write output. Default: mktemp -d.
+  --worktree  Local-diff review: include uncommitted edits and untracked files
+              (diff the working tree against the merge base). Griffe is reported
+              as skipped in this mode: it reads git refs, not the working tree.
 
 Writes:
   static-analysis.json  - Structured results from all tools
@@ -45,24 +48,51 @@ def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
 
+# Set by `--worktree` (local-diff review): diff the WORKING TREE against the merge
+# base so uncommitted edits and untracked files count. PR review diffs committed
+# history only.
+WORKTREE = False
+
+
+def diff_forms(base_ref: str) -> list[list[str]]:
+    """The `git diff` revision arguments to try, in order (see triage.py)."""
+    if not WORKTREE:
+        return [[f"{base_ref}...HEAD"], [base_ref, "HEAD"]]
+    forms = [[base_ref]]
+    mb = run(["git", "merge-base", base_ref, "HEAD"])
+    if mb.returncode == 0 and mb.stdout.strip():
+        forms.insert(0, [mb.stdout.strip()])
+    return forms
+
+
+def untracked_files(pattern: str) -> list[str]:
+    """Untracked, non-ignored files matching `pattern` (worktree mode only)."""
+    if not WORKTREE:
+        return []
+    r = run(["git", "ls-files", "--others", "--exclude-standard", "--", pattern])
+    return [f for f in r.stdout.splitlines() if f] if r.returncode == 0 else []
+
+
 def git_changed_files(base_ref: str, pattern: str) -> list[str]:
-    """Get changed files matching pattern between base_ref and HEAD."""
-    for sep in ("...", " "):
-        r = run(["git", "diff", "--name-only", "--diff-filter=ACMR",
-                 f"{base_ref}{'...' if sep == '...' else ''}HEAD" if sep == "..." else base_ref,
-                 *([] if sep == "..." else ["HEAD"]),
-                 "--", pattern])
+    """Get changed files matching pattern between base_ref and HEAD (or the worktree)."""
+    changed: list[str] = []
+    for form in diff_forms(base_ref):
+        r = run(["git", "diff", "--name-only", "--diff-filter=ACMR", *form, "--", pattern])
         if r.returncode == 0 and r.stdout.strip():
-            return [f for f in r.stdout.strip().splitlines() if f]
-    return []
+            changed = [f for f in r.stdout.strip().splitlines() if f]
+            break
+    return changed + [f for f in untracked_files(pattern) if f not in changed]
 
 
 def extract_diff_ranges(base_ref: str, *patterns: str) -> dict[str, list[list[int]]]:
     """Parse diff hunks to get new-file line ranges per changed file."""
     pat_args = ["--"] + list(patterns) if patterns else ["--", "*.py"]
-    r = run(["git", "diff", "-U0", f"{base_ref}...HEAD", *pat_args])
-    if r.returncode != 0:
-        r = run(["git", "diff", "-U0", base_ref, "HEAD", *pat_args])
+    forms = diff_forms(base_ref)
+    r = run(["git", "diff", "-U0", *forms[0], *pat_args])
+    for form in forms[1:]:
+        if r.returncode == 0:
+            break
+        r = run(["git", "diff", "-U0", *form, *pat_args])
 
     hunk_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
     ranges: dict[str, list[list[int]]] = {}
@@ -79,6 +109,11 @@ def extract_diff_ranges(base_ref: str, *patterns: str) -> dict[str, list[list[in
                     ranges.setdefault(current_file, []).append(
                         [start, start + count - 1]
                     )
+    for pattern in patterns or ("*.py",):
+        for path in untracked_files(pattern):
+            lines = len(Path(path).read_text(errors="replace").splitlines())
+            if lines:
+                ranges[path] = [[1, lines]]
     return ranges
 
 
@@ -169,6 +204,12 @@ def run_towncrier(base_ref: str) -> dict:
 
 
 def run_griffe(base_ref: str, head_ref: str, repo_root: str) -> dict:
+    if WORKTREE:
+        return {
+            "skipped": True,
+            "reason": "uncommitted changes: griffe compares git refs and cannot see "
+            "them; commit, or review the PR, for an API-break check",
+        }
     try:
         from griffe import find_breaking_changes, load_git
     except ImportError:
@@ -290,13 +331,19 @@ def run_clippy(changed_rs: list[str], ranges: dict, repo_root: str) -> dict:
 # ---------------------------------------------------------------------------
 
 def main() -> None:
-    if len(sys.argv) < 2:
-        print("Usage: static-analysis.py <base_ref> [repo_root] [output_dir]", file=sys.stderr)
+    global WORKTREE
+    WORKTREE = "--worktree" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--worktree"]
+    if not args:
+        print(
+            "Usage: static-analysis.py <base_ref> [repo_root] [output_dir] [--worktree]",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
-    base_ref = sys.argv[1]
-    repo_root = sys.argv[2] if len(sys.argv) > 2 else "."
-    outdir = sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp(prefix="static-analysis-")
+    base_ref = args[0]
+    repo_root = args[1] if len(args) > 1 else "."
+    outdir = args[2] if len(args) > 2 else tempfile.mkdtemp(prefix="static-analysis-")
     os.makedirs(outdir, exist_ok=True)
     os.chdir(repo_root)
 

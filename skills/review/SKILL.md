@@ -200,11 +200,14 @@ Two deterministic passes run before the panel and **neither reads the other's ou
 # PR mode — baseRefName from metadata.json; both write into $CONTEXT_DIR:
 BASE=origin/{baseRefName}          # local diff mode: BASE=origin/main, and use a shared tmp dir:
 OUT="$CONTEXT_DIR"                 #   OUT=$(mktemp -d) in local mode
-~/.claude/skills/lib/triage.py          "$BASE" {repo_root} "$OUT" >/dev/null &
-~/.claude/skills/lib/static-analysis.py "$BASE" {repo_root} "$OUT" >/dev/null &
+WT=""                              # local diff mode ONLY: WT=--worktree (see below)
+~/.claude/skills/lib/triage.py          "$BASE" {repo_root} "$OUT" $WT >/dev/null &
+~/.claude/skills/lib/static-analysis.py "$BASE" {repo_root} "$OUT" $WT >/dev/null &
 wait                              # both finish before step 4 (agent launch) either way
 TRIAGE_DIR="$OUT"; ANALYSIS_DIR="$OUT"
 ```
+
+**Local diff mode must pass `--worktree`** to both scripts. Without it they diff committed history only (`base...HEAD`), so a review of uncommitted work sees no changed files: triage reports `trivial: true` for a real logic edit, and ruff, bandit and the rest run on nothing, which reads as a clean result (seen on a one-line `a + b` to `a - b` edit). With `--worktree` they diff the working tree against the merge base and also include untracked new files. Never pass it in PR mode: a PR is reviewed as committed. Griffe reads git refs, so in `--worktree` mode it reports `skipped` with a reason; list that under *Coverage* (an uncommitted change gets no automated API-break check).
 
 **Risk-shape triage** classifies the diff by **risk-shape, not size** (a 1-line `if x` → `if x or True` is not trivial; a 500-line mechanical rename is). `$TRIAGE_DIR/triage.json` = `{trivial, surfaces{compat,tests,docs,perf}, files[]}` (`files[]` is a per-file debug aid). Read `.trivial` here for the routing below; step 4 reads `.surfaces` (do **not** re-derive those deterministic triggers — single source). Static-analysis output is consumed in step 3.
 
@@ -232,7 +235,7 @@ Already produced by the parallel launch in step 2b — **do not re-run it here.*
 
 If you reach this step without having run 2b (e.g. an aspect-explicit `/review code 99` that skipped triage routing), run it standalone:
 ```bash
-ANALYSIS_DIR=$(~/.claude/skills/lib/static-analysis.py origin/{baseRefName} {repo_root} "$CONTEXT_DIR")  # local: origin/main
+ANALYSIS_DIR=$(~/.claude/skills/lib/static-analysis.py origin/{baseRefName} {repo_root} "$CONTEXT_DIR")  # local: origin/main, plus --worktree
 ```
 
 | Tool | Fed to aspect | Skipped when |

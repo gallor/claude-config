@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Deterministic review triage: shape (trivial?) + surface (which aspects) signals.
 
-Usage: triage.py <base_ref> [repo_root] [output_dir]
+Usage: triage.py <base_ref> [repo_root] [output_dir] [--worktree]
 
   base_ref    Git ref to diff against (e.g. origin/main, HEAD~1, abc123)
   repo_root   Repository root directory. Default: cwd.
   output_dir  Where to write output. Default: mktemp -d.
+  --worktree  Local-diff review: diff the working tree against the merge base so
+              uncommitted edits and untracked files count. Without it only
+              committed history (`base...HEAD`) is seen, which is right for a PR.
 
 Writes:
   triage.json  - {trivial, surfaces{compat,tests,docs,perf}, files[]}
@@ -133,6 +136,36 @@ class RefUnresolved(RuntimeError):
     """The base ref could not be resolved by any diff form (distinct from empty diff)."""
 
 
+# Set by `--worktree` (local-diff review): diff the WORKING TREE against the merge
+# base, so uncommitted edits count. Default (PR review) diffs committed history only.
+_WORKTREE = False
+
+
+def _diff_forms(base_ref: str) -> list[list[str]]:
+    """The `git diff` revision arguments to try, in order.
+
+    PR mode: `base...HEAD`, then `base HEAD`. Worktree mode: the merge base against
+    the working tree (tracked edits, staged or not), then `base` against it; with no
+    `HEAD` operand git compares the working tree.
+    """
+    if not _WORKTREE:
+        return [[f"{base_ref}...HEAD"], [base_ref, "HEAD"]]
+    forms = [[base_ref]]
+    mb = _run(["git", "merge-base", base_ref, "HEAD"])
+    if mb.returncode == 0 and mb.stdout.strip():
+        forms.insert(0, [mb.stdout.strip()])
+    return forms
+
+
+def _untracked_files() -> list[str]:
+    """Untracked, non-ignored files: `git diff` never lists them, but a new module is
+    exactly what a local review must not miss. Only consulted in worktree mode."""
+    if not _WORKTREE:
+        return []
+    r = _run(["git", "ls-files", "--others", "--exclude-standard"])
+    return [p for p in r.stdout.splitlines() if p] if r.returncode == 0 else []
+
+
 def _changed_files(base_ref: str) -> list[tuple[str, str, str | None]]:
     """Return [(status, new_path, old_path)] for changed files. status in ACMRD.
 
@@ -146,12 +179,8 @@ def _changed_files(base_ref: str) -> list[tuple[str, str, str | None]]:
     as trivial (fail *unsafe*). The caller fails safe on `RefUnresolved`.
     """
     resolved = False
-    for triple in (True, False):
-        ref = f"{base_ref}...HEAD" if triple else base_ref
-        args = ["git", "diff", "--name-status", "--diff-filter=ACMRD", ref]
-        if not triple:
-            args.append("HEAD")
-        r = _run(args)
+    for form in _diff_forms(base_ref):
+        r = _run(["git", "diff", "--name-status", "--diff-filter=ACMRD", *form])
         if r.returncode != 0:
             continue
         resolved = True
@@ -165,6 +194,8 @@ def _changed_files(base_ref: str) -> list[tuple[str, str, str | None]]:
                 out.append((status, parts[2], parts[1]))  # (R, new, old)
             else:
                 out.append((status, parts[-1], None))
+        listed = {path for _s, path, _o in out}
+        out.extend(("A", p, None) for p in _untracked_files() if p not in listed)
         return out
     if not resolved:
         raise RefUnresolved(f"could not resolve base ref {base_ref!r}")
@@ -179,16 +210,16 @@ def _file_at(ref: str, path: str) -> str | None:
 
 def _diff_added_lines(base_ref: str, path: str) -> list[str]:
     """The '+' lines added to `path` (for docstring / import detection)."""
-    for ref in (f"{base_ref}...HEAD", base_ref):
-        r = _run(
-            ["git", "diff", "-U0", ref, *([] if "..." in ref else ["HEAD"]), "--", path]
-        )
+    for form in _diff_forms(base_ref):
+        r = _run(["git", "diff", "-U0", *form, "--", path])
         if r.returncode == 0 and r.stdout:
             return [
                 line[1:]
                 for line in r.stdout.splitlines()
                 if line.startswith("+") and not line.startswith("+++")
             ]
+    if path in _untracked_files() and Path(path).is_file():
+        return Path(path).read_text().splitlines()
     return []
 
 
@@ -387,12 +418,18 @@ def triage(base_ref: str, repo_root: str) -> dict:
 
 
 def main() -> None:
-    if len(sys.argv) < 2:
-        print("Usage: triage.py <base_ref> [repo_root] [output_dir]", file=sys.stderr)
+    global _WORKTREE
+    _WORKTREE = "--worktree" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--worktree"]
+    if not args:
+        print(
+            "Usage: triage.py <base_ref> [repo_root] [output_dir] [--worktree]",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    base_ref = sys.argv[1]
-    repo_root = sys.argv[2] if len(sys.argv) > 2 else "."
-    outdir = sys.argv[3] if len(sys.argv) > 3 else tempfile.mkdtemp(prefix="triage-")
+    base_ref = args[0]
+    repo_root = args[1] if len(args) > 1 else "."
+    outdir = args[2] if len(args) > 2 else tempfile.mkdtemp(prefix="triage-")
     os.makedirs(outdir, exist_ok=True)
 
     result = triage(base_ref, os.path.abspath(repo_root))

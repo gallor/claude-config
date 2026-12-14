@@ -38,11 +38,33 @@ Review code changes using specialized agents, or summarize issue discussions.
 
 ### 0. Preflight: orchestrator model check
 
-The panel is calibrated for an Opus-class orchestrator. Before anything else, identify the model this session is running on from your own system context (the model ID you were given). If it is **not** an Opus model, make the first line of your output this warning, then continue the review normally:
+The panel is calibrated for an Opus-class orchestrator. Before anything else, identify the model this session is running on from your own system context (the model ID you were given).
 
-> ⚠️ **Model mismatch:** `/review` expects an Opus-class orchestrator, but this session is running `<model id>`. Contradiction detection and the premise verdict are lower-confidence; re-run from an Opus session for a calibrated review.
+**Opus model → proceed to step 1.** Print nothing extra.
 
-Do not block on it: the warning is informational. If the session is Opus, print nothing extra. Repeat the mismatch in the run-context footer (step 7).
+**Not an Opus model → re-run the whole review in a headless Opus 5.5 process, unless the loop guard says you already are that process.**
+
+1. **Loop guard.** Run `printenv CLAUDE_REVIEW_REEXEC`. If it prints `1`, you are the re-executed child: do not launch another process. Use the fallback below (warning, then review inline). This is what stops `/review` from spawning itself forever if the child lands on a non-Opus model.
+2. **Re-exec.** Otherwise run this from the current working directory (so the child sees the same repo and worktree), passing the arguments exactly as the user typed them in place of `<args>`:
+
+   ```bash
+   CLAUDE_REVIEW_REEXEC=1 CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 claude -p "/review <args>" \
+     --model claude-opus-5-5 --no-session-persistence --permission-mode dontAsk \
+     --allowedTools "Bash Read Grep Glob Agent WebFetch Skill"
+   ```
+
+   Keep the prompt **before** the flags and `--allowedTools` **last**: it takes a variable number of values and swallows a prompt placed after it ("Input must be provided either through stdin or as a prompt argument").
+
+   - Add `Edit Write` to `--allowedTools` only when `<args>` contains `--loop` or `--yolo` (loop mode applies fixes to the working tree). A plain review stays read-only.
+   - Run it with `run_in_background: true`: a review can outlast the 600 s foreground cap. You are notified on completion; do not poll or sleep.
+   - `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` is required for the reason given under "Background-agent ceiling" in step 5.
+   - The child has no access to this conversation. That is intended: it reviews the diff and PR cold, which also gives a PR this session authored an independent reviewer.
+3. **Relay.** Present the child's output as the review, verbatim, preceded by one line: `Ran on Opus 5.5 in a headless re-run (this session: <model id>).` Then **stop; skip steps 1-9**, because the child already ran them (including the step-9 review-gate stamp). Follow-up curation (`A`, `1,3`, `discard 2`) is handled by this session against the relayed text.
+4. **Fallback.** If `claude` is not on `PATH`, the command exits non-zero, or its output is empty, say so in one line (name the failure, e.g. "headless Opus run failed: exit 1"), then make the first line of the review this warning and continue the review inline on the current model:
+
+   > ⚠️ **Model mismatch:** `/review` expects an Opus-class orchestrator, but this session is running `<model id>`. Contradiction detection and the premise verdict are lower-confidence; re-run from an Opus session for a calibrated review.
+
+   The same warning applies when the loop guard fires. Repeat the mismatch in the run-context footer (step 7). Never skip the review because the re-exec failed.
 
 ### 1. Parse arguments
 

@@ -378,5 +378,93 @@ def test_unresolvable_base_ref_fails_safe():
         assert "error" in d
 
 
+# --- --worktree: uncommitted changes (local-diff review) -------------------------
+
+
+def _triage_worktree(base_files, committed=None, uncommitted=None):
+    """Return triage.json for a repo whose latest edits are NOT committed.
+
+    base commit holds `base_files`; `committed` (optional) is a second commit;
+    `uncommitted` is written to the working tree afterwards, and `--worktree` is
+    passed, as the review skill does in local-diff mode. A new path in
+    `uncommitted` is an untracked file.
+    """
+    with tempfile.TemporaryDirectory() as repo, tempfile.TemporaryDirectory() as out:
+        _git(repo, "init", "-q")
+        _git(repo, "config", "user.email", "t@t")
+        _git(repo, "config", "user.name", "t")
+        for path, content in base_files.items():
+            Path(repo, path).write_text(content)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "base")
+        base_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+        ).stdout.strip()
+        if committed:
+            for path, content in committed.items():
+                Path(repo, path).write_text(content)
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "head")
+        for path, content in (uncommitted or {}).items():
+            Path(repo, path).write_text(content)
+        subprocess.run(
+            [sys.executable, str(SCRIPT), base_sha, repo, out, "--worktree"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return json.loads(Path(out, "triage.json").read_text())
+
+
+def test_worktree_uncommitted_logic_change_is_not_trivial():
+    """The bug this flag fixes: a `+` to `-` edit that was never committed."""
+    r = _triage_worktree(
+        {"calc.py": "def add(a, b):\n    return a + b\n"},
+        uncommitted={"calc.py": "def add(a, b):\n    return a - b\n"},
+    )
+    assert r["trivial"] is False
+    assert [f["path"] for f in r["files"]] == ["calc.py"]
+
+
+def test_worktree_untracked_new_python_file_is_not_trivial():
+    """A brand-new module is untracked, so `git diff` alone never lists it."""
+    r = _triage_worktree(
+        {"README.md": "# Hi\n"}, uncommitted={"new.py": "def f():\n    return 1\n"}
+    )
+    assert r["trivial"] is False
+    assert "new.py" in [f["path"] for f in r["files"]]
+
+
+def test_worktree_sees_committed_and_uncommitted_together():
+    """A committed prose edit plus an uncommitted logic edit is one non-trivial diff."""
+    r = _triage_worktree(
+        {"README.md": "# Hi\n", "calc.py": "def f():\n    return 1\n"},
+        committed={"README.md": "# Hi\n\nmore\n"},
+        uncommitted={"calc.py": "def f():\n    return 2\n"},
+    )
+    assert r["trivial"] is False
+
+
+def test_worktree_uncommitted_prose_only_is_still_trivial():
+    """The flag does not make everything non-trivial: shape is still judged."""
+    r = _triage_worktree(
+        {"README.md": "# Hi\n"}, uncommitted={"README.md": "# Hi\n\nmore words\n"}
+    )
+    assert r["trivial"] is True
+
+
+def test_worktree_surfaces_see_uncommitted_files():
+    """Surface signals (tests touched, docs, compat) read the same working-tree diff."""
+    r = _triage_worktree(
+        {"a.py": '__all__ = ["f"]\n\n\ndef f():\n    return 1\n'},
+        uncommitted={
+            "a.py": '__all__ = ["f", "g"]\n\n\ndef f():\n    return 1\n',
+            "test_a.py": "def test_f():\n    assert True\n",
+        },
+    )
+    assert r["surfaces"]["tests"] is True
+    assert r["surfaces"]["compat"] is True
+
+
 if __name__ == "__main__":
     sys.exit(subprocess.call([sys.executable, "-m", "pytest", "-q", __file__]))
